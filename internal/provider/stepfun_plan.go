@@ -44,6 +44,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -512,11 +513,17 @@ func stepfunRate(v any) (float64, bool) {
 	return max(0, min(1, f)), true
 }
 
+// stepfunFinite rejects NaN and infinities, which number can parse from
+// strings but which are not quota readings.
+func stepfunFinite(f float64) bool {
+	return !math.IsNaN(f) && !math.IsInf(f, 0)
+}
+
 // stepfunTime reads a time given in seconds or milliseconds, zero being
 // none.
 func stepfunTime(v any) (time.Time, bool) {
 	f, ok := number(v)
-	if !ok || f <= 0 {
+	if !ok || !stepfunFinite(f) || f <= 0 {
 		return time.Time{}, false
 	}
 	if f > 1e12 {
@@ -536,13 +543,18 @@ func stepfunTime(v any) (time.Time, bool) {
 // as 0 left and 0 for its reset, which is no window rather than one used up.
 // Credits that never reset (a monthly plan's, gone when the plan ends) tell
 // their reset as 0 too, but come with credit_buckets: those are a window
-// with no reset.
+// with no reset. model_pool_rate_limits are model-specific sub-quotas of the
+// plan's credits; the monthly DeepSeek pool is kept as its own window so
+// using it up does not spend the account's allowance for other models.
+const stepfunDeepSeekModel = "deepseek-v4.1-flash"
+
 func readStepPlan(b []byte) ([]QuotaWindow, error) {
 	var r struct {
-		FiveLeft    any `json:"five_hour_usage_left_rate"`
-		FiveReset   any `json:"five_hour_usage_reset_time"`
-		WeekLeft    any `json:"weekly_usage_left_rate"`
-		WeekReset   any `json:"weekly_usage_reset_time"`
+		FiveLeft    any             `json:"five_hour_usage_left_rate"`
+		FiveReset   any             `json:"five_hour_usage_reset_time"`
+		WeekLeft    any             `json:"weekly_usage_left_rate"`
+		WeekReset   any             `json:"weekly_usage_reset_time"`
+		ModelPools  json.RawMessage `json:"model_pool_rate_limits"`
 		CreditLimit struct {
 			Left    any               `json:"subscription_credit_left_rate"`
 			Reset   any               `json:"subscription_credit_reset_time"`
@@ -571,6 +583,68 @@ func readStepPlan(b []byte) ([]QuotaWindow, error) {
 	add("5 hours", 5*time.Hour, r.FiveLeft, r.FiveReset, false)
 	add("7 days", 7*24*time.Hour, r.WeekLeft, r.WeekReset, false)
 	add("Credits", 0, r.CreditLimit.Left, r.CreditLimit.Reset, len(r.CreditLimit.Buckets) > 0)
+
+	var pools []json.RawMessage
+	if len(r.ModelPools) != 0 && json.Unmarshal(r.ModelPools, &pools) == nil {
+		for _, raw := range pools {
+			var p struct {
+				PoolKey   string   `json:"pool_key"`
+				Models    []string `json:"models"`
+				Window    string   `json:"window"`
+				Limit     any      `json:"limit"`
+				Used      any      `json:"used"`
+				Remaining any      `json:"remaining"`
+				ResetTime any      `json:"reset_time"`
+				LeftRate  any      `json:"left_rate"`
+			}
+			if json.Unmarshal(raw, &p) != nil || p.PoolKey != "deepseek" || p.Window != "monthly" || !slices.Contains(p.Models, stepfunDeepSeekModel) {
+				continue
+			}
+			limit, ok := number(p.Limit)
+			if !ok || !stepfunFinite(limit) || limit <= 0 {
+				continue
+			}
+			reset, ok := stepfunTime(p.ResetTime)
+			if !ok {
+				continue
+			}
+			used, usedOK := number(p.Used)
+			if usedOK && !stepfunFinite(used) {
+				usedOK = false
+			}
+			remaining, remainingOK := number(p.Remaining)
+			if remainingOK && !stepfunFinite(remaining) {
+				remainingOK = false
+			}
+			left, leftOK := stepfunRate(p.LeftRate)
+			if leftOK && !stepfunFinite(left) {
+				leftOK = false
+			}
+			var share float64
+			switch {
+			case usedOK:
+				share = used / limit
+			case remainingOK:
+				share = 1 - remaining/limit
+			case leftOK:
+				share = 1 - left
+			default:
+				continue
+			}
+			share = max(0, min(1, share))
+			w := QuotaWindow{
+				Name:     "DeepSeek 月度额度",
+				Model:    stepfunDeepSeekModel,
+				Span:     30 * 24 * time.Hour,
+				Unit:     "credits",
+				Limit:    limit,
+				Used:     share * 100,
+				Amount:   max(0, min(limit, share*limit)),
+				ResetsAt: &reset,
+			}
+			out = append(out, w)
+		}
+	}
 	return out, nil
 }
 
@@ -892,10 +966,34 @@ func stepPlanKeyQuota(ctx context.Context, p Provider) (plan string, until *time
 	return readStepPlanUsage(b)
 }
 
+// mergeStepPlanModelPoolWindows adds the web session's DeepSeek window to
+// the key's windows, without counting a future key-reported copy twice.
+func mergeStepPlanModelPoolWindows(ws, pools []QuotaWindow) []QuotaWindow {
+	type windowKey struct{ model, name string }
+	seen := make(map[windowKey]bool, len(ws))
+	for _, w := range ws {
+		seen[windowKey{w.Model, w.Name}] = true
+	}
+	for _, w := range pools {
+		if w.Model != stepfunDeepSeekModel {
+			continue
+		}
+		k := windowKey{w.Model, w.Name}
+		if seen[k] {
+			continue
+		}
+		ws = append(ws, w)
+		seen[k] = true
+	}
+	return ws
+}
+
 // stepPlanQuota is the Step Plan of p's key in use as a card: asked with
 // the key (stepPlanByKey), and with the provider's own sign-in when the
 // key can't be told it all and session says the sign-in is that key's
-// account's (stepPlanSessionFor).
+// account's (stepPlanSessionFor). A complete key reading is kept as the
+// card's plan and aggregate credits; a matching session only adds the
+// model-specific pools the key does not report.
 func stepPlanQuota(ctx context.Context, p Provider, session bool) SubscriptionQuota {
 	q := SubscriptionQuota{Provider: p.ID, Name: p.Name, Icon: p.Icon, Windows: []QuotaWindow{}}
 	if stepPlanByKey(p) {
@@ -917,6 +1015,11 @@ func stepPlanQuota(ctx context.Context, p Provider, session bool) SubscriptionQu
 		}
 		q.Plan, q.Until = plan, until
 		q.Windows = append(q.Windows, ws...)
+		if session {
+			if web := stepPlanSessionQuota(ctx, p); web.Error == "" {
+				q.Windows = mergeStepPlanModelPoolWindows(q.Windows, web.Windows)
+			}
+		}
 		switch {
 		case len(q.Windows) == 0 && q.Plan == "":
 			q.Error = "this StepFun account has no Step Plan"

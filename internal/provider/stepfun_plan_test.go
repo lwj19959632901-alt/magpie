@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -127,6 +128,161 @@ func TestReadStepPlan(t *testing.T) {
 	ws, _ = readStepPlan([]byte(`{"five_hour_usage_left_rate":0.6,"five_hour_usage_reset_time":"1790680000","weekly_usage_left_rate":0,"weekly_usage_reset_time":"0","plan_credit_rate_limit":{"subscription_credit_left_rate":0,"subscription_credit_reset_time":"0","credit_buckets":[]}}`))
 	if len(ws) != 1 || ws[0].Name != "5 hours" {
 		t.Errorf("no credits: %+v", ws)
+	}
+}
+
+const stepPlanDeepSeekPoolBody = `{"model_pool_rate_limits":[{"pool_key":"deepseek","models":["deepseek-v4.1-flash"],"window":"monthly","limit":"800000000","used":"100000000","remaining":"700000000","reset_time":"1793000000","left_rate":0.875}]}`
+
+// The web session's monthly DeepSeek pool is a model-specific credit
+// window. Missing or malformed pools are ignored rather than guessed.
+func TestReadStepPlanDeepSeekPool(t *testing.T) {
+	ws, err := readStepPlan([]byte(stepPlanDeepSeekPoolBody))
+	if err != nil || len(ws) != 1 {
+		t.Fatalf("%+v %v", ws, err)
+	}
+	w := ws[0]
+	if w.Name != "DeepSeek 月度额度" || w.Model != "deepseek-v4.1-flash" || w.Span != 30*24*time.Hour || w.Unit != "credits" || w.Limit != 800000000 || w.Amount != 100000000 || w.Used < 12.499 || w.Used > 12.501 || w.ResetsAt == nil || w.ResetsAt.Unix() != 1793000000 || w.Aside {
+		t.Errorf("DeepSeek pool: %+v", w)
+	}
+
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"missing limit", strings.Replace(stepPlanDeepSeekPoolBody, `"limit":"800000000",`, ``, 1)},
+		{"zero limit", strings.Replace(stepPlanDeepSeekPoolBody, `"limit":"800000000"`, `"limit":"0"`, 1)},
+		{"malformed limit", strings.Replace(stepPlanDeepSeekPoolBody, `"limit":"800000000"`, `"limit":"nope"`, 1)},
+		{"non-finite limit", strings.Replace(stepPlanDeepSeekPoolBody, `"limit":"800000000"`, `"limit":"+Inf"`, 1)},
+		{"missing reset", strings.Replace(stepPlanDeepSeekPoolBody, `"reset_time":"1793000000",`, ``, 1)},
+		{"non-finite reset", strings.Replace(stepPlanDeepSeekPoolBody, `"reset_time":"1793000000"`, `"reset_time":"+Inf"`, 1)},
+		{"wrong window", strings.Replace(stepPlanDeepSeekPoolBody, `"window":"monthly"`, `"window":"daily"`, 1)},
+		{"wrong pool", strings.Replace(stepPlanDeepSeekPoolBody, `"pool_key":"deepseek"`, `"pool_key":"other"`, 1)},
+		{"wrong models", strings.Replace(stepPlanDeepSeekPoolBody, `["deepseek-v4.1-flash"]`, `["deepseek-chat"]`, 1)},
+		{"malformed models", strings.Replace(stepPlanDeepSeekPoolBody, `"models":["deepseek-v4.1-flash"]`, `"models":{}`, 1)},
+		{"missing usage", strings.Replace(strings.Replace(strings.Replace(stepPlanDeepSeekPoolBody, `"used":"100000000",`, ``, 1), `"remaining":"700000000",`, ``, 1), `,"left_rate":0.875`, ``, 1)},
+		{"malformed pool list", `{"model_pool_rate_limits":{}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ws, err := readStepPlan([]byte(tc.body))
+			if err != nil || len(ws) != 0 {
+				t.Errorf("%+v %v", ws, err)
+			}
+		})
+	}
+
+	// used is preferred; remaining and left_rate are exact fallbacks.
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"remaining", strings.Replace(stepPlanDeepSeekPoolBody, `"used":"100000000",`, ``, 1)},
+		{"left rate", strings.Replace(strings.Replace(stepPlanDeepSeekPoolBody, `"used":"100000000",`, ``, 1), `"remaining":"700000000",`, ``, 1)},
+		{"non-finite used", strings.Replace(stepPlanDeepSeekPoolBody, `"used":"100000000"`, `"used":"NaN"`, 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ws, err := readStepPlan([]byte(tc.body))
+			if err != nil || len(ws) != 1 || ws[0].Used < 12.499 || ws[0].Used > 12.501 || ws[0].Amount != 100000000 {
+				t.Errorf("%+v %v", ws, err)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		used string
+		want float64
+	}{{"-100000000", 0}, {"900000000", 100}} {
+		t.Run("clamp "+tc.used, func(t *testing.T) {
+			body := strings.Replace(stepPlanDeepSeekPoolBody, `"used":"100000000"`, `"used":"`+tc.used+`"`, 1)
+			ws, err := readStepPlan([]byte(body))
+			if err != nil || len(ws) != 1 || ws[0].Used != tc.want {
+				t.Errorf("%+v %v", ws, err)
+			}
+		})
+	}
+}
+
+func TestMergeStepPlanModelPoolWindows(t *testing.T) {
+	ws := []QuotaWindow{
+		{Name: "Credits"},
+		{Name: "DeepSeek 月度额度", Model: "deepseek-v4.1-flash", Used: 12.5},
+	}
+	pools := []QuotaWindow{
+		{Name: "DeepSeek 月度额度", Model: "deepseek-v4.1-flash", Used: 99},
+		{Name: "DeepSeek 月度额度", Model: "deepseek-chat", Used: 99},
+		{Name: "Other", Model: "deepseek-v4.1-flash", Used: 20},
+		{Name: "Other", Model: "deepseek-v4.1-flash", Used: 30},
+	}
+	got := mergeStepPlanModelPoolWindows(ws, pools)
+	if len(got) != 3 || got[1].Used != 12.5 || got[2].Name != "Other" || got[2].Used != 20 {
+		t.Errorf("merged: %+v", got)
+	}
+}
+
+// A complete API Key reading remains the card's plan and aggregate
+// Credits. A matching web session only supplements its DeepSeek pool, and
+// a failed web read leaves the key's card untouched.
+func TestStepPlanQuotaMergesDeepSeekPool(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	forgetPlanQuotas()
+	t.Cleanup(forgetPlanQuotas)
+	api := newFakeStepPlanAPI(t, "com")
+	f := newFakeStepFun(t, "com")
+	f.rateBody = stepPlanDeepSeekPoolBody
+	acc, ref := stepfunTokens(f.account, time.Now().Add(time.Hour), true)
+	f.access.Store(acc)
+	ctx := context.Background()
+	p := Provider{ID: "stepfun-cn", Name: "StepFun (China)", Icon: "stepfun", Key: "sf-k", Chat: "https://api.stepfun.com/step_plan/v1", Anthropic: "https://api.stepfun.com/step_plan"}
+	if err := SaveStepFunSession(ctx, p.ID, "com", acc, ref, "web-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Save(p); err != nil {
+		t.Fatal(err)
+	}
+	if !stepPlanSessionFor(p) {
+		t.Fatal("the saved session is not matched to the key")
+	}
+
+	q := stepPlanQuota(ctx, p, true)
+	if q.Error != "" || q.Plan != "Token-Plus-月付-官方原价" || q.Until == nil || q.Until.UnixMilli() != 1769875200000 || len(q.Windows) != 2 {
+		t.Fatalf("card: %+v", q)
+	}
+	if w := q.Windows[0]; w.Name != "Credits" || w.Limit != 1600000000 || w.Amount != 617000000 {
+		t.Errorf("aggregate credits: %+v", w)
+	}
+	if w := q.Windows[1]; w.Name != "DeepSeek 月度额度" || w.Model != "deepseek-v4.1-flash" || w.Used < 12.499 || w.Used > 12.501 {
+		t.Errorf("DeepSeek pool: %+v", w)
+	}
+	if n := api.asked.Load(); n != 1 {
+		t.Errorf("API Key asked %d times", n)
+	}
+
+	f.rateBody = `{`
+	q = stepPlanQuota(ctx, p, true)
+	if q.Error != "" || q.Plan != "Token-Plus-月付-官方原价" || len(q.Windows) != 1 || q.Windows[0].Name != "Credits" {
+		t.Errorf("failed web read: %+v", q)
+	}
+}
+
+// An exhausted DeepSeek sub-quota stops only its exact model. Step models
+// and the rest of the DeepSeek family keep their own allowance.
+func TestDeepSeekPoolAllowance(t *testing.T) {
+	now := time.Now()
+	body := strings.Replace(stepPlanDeepSeekPoolBody, `"used":"100000000"`, `"used":"800000000"`, 1)
+	body = strings.Replace(body, `"remaining":"700000000"`, `"remaining":"0"`, 1)
+	body = strings.Replace(body, `"left_rate":0.875`, `"left_rate":0`, 1)
+	body = strings.Replace(body, `"reset_time":"1793000000"`, `"reset_time":"`+strconv.FormatInt(now.Add(time.Hour).Unix(), 10)+`"`, 1)
+	ws, err := readStepPlan([]byte(body))
+	if err != nil || len(ws) != 1 {
+		t.Fatalf("%+v %v", ws, err)
+	}
+	a := allowanceOf(ws, now)
+	if used, renews := a.For("deepseek-v4.1-flash", now); used != 100 || len(renews) != 1 {
+		t.Errorf("DeepSeek: used %v, renews %v", used, renews)
+	}
+	for _, model := range []string{"step-5", "deepseek-v4.1", "deepseek-chat"} {
+		if used, renews := a.For(model, now); used != 0 || len(renews) != 0 {
+			t.Errorf("%s: used %v, renews %v", model, used, renews)
+		}
 	}
 }
 
